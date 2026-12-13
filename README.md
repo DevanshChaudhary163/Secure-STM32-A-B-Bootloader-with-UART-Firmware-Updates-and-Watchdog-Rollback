@@ -4,9 +4,9 @@
 [![Core](https://img.shields.io/badge/Core-ARM%20Cortex--M4%20%40%2084MHz-0091BD?style=for-the-badge&logo=arm&logoColor=white)](https://developer.arm.com/Processors/Cortex-M4)
 [![Language](https://img.shields.io/badge/Language-C%20%2F%20Python-00599C?style=for-the-badge&logo=c&logoColor=white)](https://en.wikipedia.org/wiki/C_(programming_language))
 [![Interface](https://img.shields.io/badge/Interface-UART%20%40%20115200-orange?style=for-the-badge)](https://en.wikipedia.org/wiki/Universal_asynchronous_receiver-transmitter)
-[![Status](https://img.shields.io/badge/Status-Active%20%2F%20Verified-success?style=for-the-badge)](https://github.com/DevanshChaudhary163/Secure-STM32-A-B-Bootloader-with-UART-Firmware-Updates-and-Watchdog-Rollback)
+[![Status](https://img.shields.io/badge/Status-Prototype-blue?style=for-the-badge)](https://github.com/DevanshChaudhary163/Secure-STM32-A-B-Bootloader-with-UART-Firmware-Updates-and-Watchdog-Rollback)
 
-> **A robust, production-grade A/B fail-safe bootloader for ARM Cortex-M microcontrollers featuring UART firmware flashing, CRC32 integrity verification, pre-boot vector table sanity validation, trial-boot staging, and automated hardware watchdog rollback.**
+> **A fail-safe dual-slot (A/B) bootloader for the STM32F401RE featuring ACK-paced UART firmware updates, CRC32 checks on every update and before every boot, vector table validation, trial-boot staging, watchdog-backed rollback and power-loss-safe metadata.**
 
 ---
 
@@ -41,7 +41,7 @@
 - [19. Firmware Selection & Slot Matching](#19-firmware-selection--slot-matching)
 - [20. Verification & Demo Test Cases](#20-verification--demo-test-cases)
 - [21. Completed Features](#21-completed-features)
-- [22. Future Roadmap](#22-future-roadmap)
+- [22. Known Limitations & Future Roadmap](#22-known-limitations--future-roadmap)
 - [23. Summary](#23-summary)
 
 ---
@@ -50,18 +50,22 @@
 
 In mission-critical embedded systems and IoT devices, firmware updates over-the-air (OTA) or over communication buses (UART, CAN, USB) present a major point of failure. If an update is interrupted, corrupted, or contains fatal bugs that prevent normal execution, the device can be bricked.
 
-This project implements an **enterprise-grade Dual-Slot (A/B) Bootloader** on the **STM32 NUCLEO-F401RE**. The bootloader executes on reset and safely mediates execution between two symmetric application slots:
+This project implements a **Dual-Slot (A/B) Bootloader** on the **STM32 NUCLEO-F401RE**. The bootloader executes on reset and safely mediates execution between two symmetric application slots:
 
 * **Slot A** (`0x08020000` - 128 KB)
 * **Slot B** (`0x08040000` - 128 KB)
 
 ### Key Architectural Highlights
 * **Active / Inactive Dual-Banking:** The device runs from one slot while updates are written exclusively to the inactive slot, eliminating downtime during transfer.
-* **Integrity Guard:** End-to-end CRC32 checksum computed directly over flashed bytes prevents flashing corrupt images.
-* **Pre-Boot Sanity Checks:** Verifies Initial Stack Pointer (MSP) in SRAM bounds and Reset Handler address inside the target slot partition.
-* **Trial-Boot Staging (`PENDING_TEST`):** Newly flashed firmware is executed in a probationary trial state.
-* **Self-Confirmation:** The new application must prove healthy operation by writing back to metadata.
-* **Automated Watchdog Rollback:** If a buggy application hangs or crashes before confirmation, the hardware Independent Watchdog (IWDG) triggers a reset, and the bootloader automatically marks the slot as `BAD` and rolls back to the previous known-good `VALID` firmware.
+* **Integrity Guard:** CRC32 computed over the flashed bytes rejects corrupt updates, and the stored CRC is checked again **before every boot**.
+* **Pre-Boot Sanity Checks:** Verifies the initial stack pointer is in SRAM and the reset handler is a Thumb address inside the slot being booted.
+* **Trial-Boot Staging (`PENDING_TEST`):** Newly flashed firmware gets exactly one trial boot.
+* **Self-Confirmation:** The new application must mark itself `VALID` in the metadata.
+* **Watchdog-Backed Rollback:** The bootloader arms the Independent Watchdog (IWDG, ~8 s) right before every jump. An application that hangs or crashes before confirming itself stops reloading it, the IWDG resets the MCU, and the bootloader marks the slot `BAD` and boots the previous `VALID` firmware.
+* **Power-Loss-Safe Metadata:** Metadata is an append-only log of CRC-protected records over two flash sectors, so a power cut during any metadata write or erase never loses the last good state.
+
+> [!IMPORTANT]
+> **What "secure" means here:** CRC32 detects *accidental* corruption only. Images are not signed or authenticated, and anyone with access to the UART in bootloader mode can flash firmware. See [Known limitations](#22-known-limitations--future-roadmap).
 
 ---
 
@@ -99,6 +103,9 @@ Flash `Bootloader.elf` onto the NUCLEO-F401RE board via the onboard ST-LINK debu
    python tools/gui_uploader.py
    ```
 4. Select your COM port, click **Read Metadata**, select the recommended application binary (`app_1.bin` or `app_2.bin`), and click **Upload Firmware**.
+
+> [!IMPORTANT]
+> **Upgrading from the previous version:** rebuild and reflash **both** applications as well as the bootloader. The bootloader now arms the watchdog before every jump, and older application builds do not reload it, so they would be reset about 8 s after starting. Old (version 1) metadata is ignored; run `metainit` once in bootloader mode, or let the first `update` create fresh metadata.
 
 ---
 
@@ -143,10 +150,10 @@ flowchart LR
         BL_CORE["Bootloader Engine<br/><code>0x08000000</code>"]
         
         subgraph FLASH_MEM["Internal Flash Memory (512 KB)"]
-            META[("Metadata Sector 4<br/><code>0x08010000</code><br/>[State, Size, CRC, Attempts]")]
+            META[("Metadata bank 0 (Sector 4)<br/><code>0x08010000</code><br/>[State, Size, CRC, Attempts]")]
             SLOT_A["Slot A (Sector 5)<br/><code>0x08020000</code> (128 KB)"]
             SLOT_B["Slot B (Sector 6)<br/><code>0x08040000</code> (128 KB)"]
-            TEST_SEC["Test / Logs (Sector 7)<br/><code>0x08060000</code> (128 KB)"]
+            META1[("Metadata bank 1 (Sector 7)<br/><code>0x08060000</code> (128 KB)")]
         end
     end
 
@@ -155,6 +162,7 @@ flowchart LR
     VCP -->|TTL UART| UART
     UART --> BL_CORE
     BL_CORE <-->|Read / Write State| META
+    BL_CORE <-->|Read / Write State| META1
     BL_CORE -->|Erase / Write / Verify| SLOT_A
     BL_CORE -->|Erase / Write / Verify| SLOT_B
     BL_CORE -.->|Vector Table Relocation & Jump| SLOT_A
@@ -172,10 +180,10 @@ flowchart TD
     subgraph MAP["STM32F401RE Flash Memory Partitioning (512 KB Total)"]
         direction TB
         SEC0["<b>Sectors 0 - 3 (64 KB Total)</b><br/><code>0x08000000 - 0x0800FFFF</code><br/>Bootloader Firmware (Hardware Init, UART Engine, CRC32, Boot Jump)"]
-        SEC4["<b>Sector 4 (64 KB)</b><br/><code>0x08010000 - 0x0801FFFF</code><br/>Boot Metadata Record (Magic: <code>0xB00710AD</code>, Active Slot, Slot States, CRCs)"]
+        SEC4["<b>Sector 4 (64 KB)</b><br/><code>0x08010000 - 0x0801FFFF</code><br/>Metadata bank 0 (append-only log of 64-byte records)"]
         SEC5["<b>Sector 5 (128 KB)</b><br/><code>0x08020000 - 0x0803FFFF</code><br/>Application Slot A (Active / Inactive App Image 1)"]
         SEC6["<b>Sector 6 (128 KB)</b><br/><code>0x08040000 - 0x0805FFFF</code><br/>Application Slot B (Active / Inactive App Image 2)"]
-        SEC7["<b>Sector 7 (128 KB)</b><br/><code>0x08060000 - 0x0807FFFF</code><br/>Diagnostic & Test Sector (Flash Verification / Log Storage)"]
+        SEC7["<b>Sector 7 (128 KB)</b><br/><code>0x08060000 - 0x0807FFFF</code><br/>Metadata bank 1 (used when bank 0 is full, and vice versa)"]
     end
     SEC0 --- SEC4 --- SEC5 --- SEC6 --- SEC7
 ```
@@ -185,27 +193,19 @@ flowchart TD
 | Sector | Memory Range | Size | Allocation | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | **Sectors 0–3** | `0x08000000 - 0x0800FFFF` | 64 KB | **Bootloader** | Core bootloader runtime, UART driver, parser, CRC engine |
-| **Sector 4** | `0x08010000 - 0x0801FFFF` | 64 KB | **Metadata** | Persistent state struct, active slot pointer, slot statuses |
+| **Sector 4** | `0x08010000 - 0x0801FFFF` | 64 KB | **Metadata bank 0** | Append-only log of CRC-protected metadata records |
 | **Sector 5** | `0x08020000 - 0x0803FFFF` | 128 KB | **Slot A** | Application image slot A (`app_1`) |
 | **Sector 6** | `0x08040000 - 0x0805FFFF` | 128 KB | **Slot B** | Application image slot B (`app_2`) |
-| **Sector 7** | `0x08060000 - 0x0807FFFF` | 128 KB | **Test / Logs** | Flash R/W diagnostic testing and persistent logging |
+| **Sector 7** | `0x08060000 - 0x0807FFFF` | 128 KB | **Metadata bank 1** | Second log bank, so one bank can be erased while the other holds the newest record |
 
-### Firmware Slot Address Definitions (`flash_if.h`)
+### Address Definitions (`flash_if.h`, `metadata_if.h`)
 
 ```c
-#define METADATA_ADDRESS   0x08010000U
-#define METADATA_SECTOR    FLASH_SECTOR_4
+#define METADATA_BANK0_ADDRESS   0x08010000U   /* FLASH_SECTOR_4,  64 KB */
+#define METADATA_BANK1_ADDRESS   0x08060000U   /* FLASH_SECTOR_7, 128 KB */
 
-#define SLOT_A_ADDRESS     0x08020000U
-#define SLOT_A_SECTOR      FLASH_SECTOR_5
-#define SLOT_A_SIZE        (128U * 1024U)
-
-#define SLOT_B_ADDRESS     0x08040000U
-#define SLOT_B_SECTOR      FLASH_SECTOR_6
-#define SLOT_B_SIZE        (128U * 1024U)
-
-#define FLASH_TEST_ADDRESS 0x08060000U
-#define FLASH_TEST_SECTOR  FLASH_SECTOR_7
+#define SLOT_A_ADDRESS           0x08020000U   /* FLASH_SECTOR_5, 128 KB */
+#define SLOT_B_ADDRESS           0x08040000U   /* FLASH_SECTOR_6, 128 KB */
 ```
 
 ---
@@ -224,14 +224,14 @@ Secure-STM32-A-B-Bootloader-with-UART-Firmware-Updates-and-Watchdog-Rollback/
 │       │   │   ├── boot_jump.h          # Stack pointer & reset handler validation and jump
 │       │   │   ├── crc_if.h             # Software IEEE 802.3 CRC32 calculation routines
 │       │   │   ├── flash_if.h           # Flash sector erase and word/buffer write drivers
-│       │   │   ├── metadata_if.h        # Metadata struct definition and CRUD operations
+│       │   │   ├── metadata_if.h        # Metadata record + API (shared with both apps)
 │       │   │   ├── main.h               # Peripheral mapping and pin definitions
 │       │   │   └── stm32f4xx_it.h       # Interrupt handlers
 │       │   └── Src/
 │       │       ├── boot_jump.c          # Cortex-M jump logic, VTOR switch, de-init
 │       │       ├── crc_if.c             # CRC32 flash computation implementation
 │       │       ├── flash_if.c           # Low-level HAL flash programming wrappers
-│       │       ├── metadata_if.c        # Sector 4 read/write/rollback logic
+│       │       ├── metadata_if.c        # Power-loss-safe metadata log (shared with both apps)
 │       │       └── main.c               # Boot decision engine & UART CLI loop
 │       ├── Drivers/                     # CMSIS and STM32F4xx HAL drivers
 │       ├── Bootloader.ioc               # STM32CubeMX hardware configuration
@@ -249,10 +249,17 @@ Secure-STM32-A-B-Bootloader-with-UART-Firmware-Updates-and-Watchdog-Rollback/
 │       ├── app_2.ioc
 │       └── STM32F401RETX_FLASH.ld       # Linker script: ORIGIN = 0x08040000, LENGTH = 128K
 │
+├── tests/
+│   └── host/                            # PC tests of metadata_if.c with a fake flash
+│
 └── tools/
-    ├── uart_update.py                   # Headless Python command-line firmware flasher
-    └── gui_uploader.py                  # Tkinter desktop GUI for slot monitoring & update
+    ├── uart_update.py                   # Command-line firmware uploader (ACK-paced)
+    ├── gui_uploader.py                  # Tkinter desktop GUI for slot monitoring & update
+    └── check_shared_files.py            # Checks metadata_if.[ch] are identical in all 3 projects
 ```
+
+> [!NOTE]
+> The bootloader and both applications read and write the same metadata, so `metadata_if.h` / `metadata_if.c` must be **identical** in all three projects. `python tools/check_shared_files.py` checks this.
 
 ---
 
@@ -320,32 +327,41 @@ SCB->VTOR = app_address;
 
 ## 9. Metadata System & Slot Lifecycle
 
-The bootloader maintains persistent state in **Flash Sector 4 (`0x08010000`)**. This structure tracks active slots, integrity hashes, and staging trial states.
+The bootloader keeps its persistent state in two flash sectors used as an **append-only log**:
+
+* Every write appends a new 64-byte record with a sequence number one higher than the newest one and a CRC32 over the record (the CRC word is programmed last).
+* Readers use the newest record whose CRC is correct. A record half-written during a power cut has a bad CRC and is ignored, so the previous record still wins.
+* When a bank is full, the *other* bank is erased and written. The newest record stays intact in the full bank until the new one is complete, so a power cut during an erase loses nothing either.
+* With 64-byte records, bank 0 holds 1024 and bank 1 2048 records, so sectors are erased rarely (flash endurance is about 10,000 cycles).
+
+`tests/host/test_metadata.c` exercises this on a PC with injected power cuts.
 
 ### Metadata Data Structure (`metadata_if.h`)
 
 ```c
 typedef struct
 {
-    uint32_t magic;           /* Magic Number: 0xB00710AD                        */
-    uint32_t version;         /* Metadata Structure Version: 1                   */
+    uint32_t magic;           /* 0xB00710AD                                         */
+    uint32_t version;         /* 2 (version-1 records from older firmware are ignored) */
+    uint32_t sequence;        /* increases by one with every write                  */
 
-    uint32_t active_slot;     /* Currently Active Boot Slot: 1 (A) or 2 (B)      */
+    uint32_t active_slot;     /* 1 (A) or 2 (B)                                     */
 
-    uint32_t slot_a_state;    /* Slot A State: EMPTY, VALID, PENDING_TEST, BAD   */
-    uint32_t slot_b_state;    /* Slot B State: EMPTY, VALID, PENDING_TEST, BAD   */
+    uint32_t slot_a_state;    /* EMPTY, VALID, PENDING_TEST, BAD                    */
+    uint32_t slot_b_state;
 
-    uint32_t slot_a_size;     /* Exact Byte Size of Slot A Binary                */
-    uint32_t slot_b_size;     /* Exact Byte Size of Slot B Binary                */
+    uint32_t slot_a_size;     /* image size in bytes, 0 = unknown (debugger-flashed) */
+    uint32_t slot_b_size;
 
-    uint32_t slot_a_crc;      /* Computed CRC32 of Slot A Flash Image            */
-    uint32_t slot_b_crc;      /* Computed CRC32 of Slot B Flash Image            */
+    uint32_t slot_a_crc;      /* CRC32 of the image, checked before every boot      */
+    uint32_t slot_b_crc;
 
-    uint32_t boot_attempts;   /* Trial Boot Attempt Counter (0 or 1)             */
+    uint32_t boot_attempts;   /* trial boot counter (0 or 1)                        */
 
-    uint32_t reserved[5];     /* Reserved for Future Expansion (Version / Auth)  */
+    uint32_t reserved[4];
 
-} boot_metadata_t;
+    uint32_t record_crc;      /* CRC32 over all words above                         */
+} boot_metadata_t;            /* 64 bytes */
 ```
 
 ### Slot States
@@ -355,7 +371,7 @@ typedef struct
 | `SLOT_STATE_EMPTY` | `0U` | No valid application binary has been programmed into this slot. |
 | `SLOT_STATE_VALID` | `1U` | Trusted firmware image. Has passed CRC32 and successful self-confirmation. |
 | `SLOT_STATE_PENDING_TEST` | `2U` | Newly flashed image staged for trial boot. Awaiting self-confirmation. |
-| `SLOT_STATE_BAD` | `3U` | Corrupted image or failed trial boot (watchdog timeout triggered). Locked out. |
+| `SLOT_STATE_BAD` | `3U` | Failed its trial boot (no self-confirmation before a reset, e.g. a watchdog reset). Never booted again until overwritten. |
 
 ### Slot Lifecycle State Machine
 
@@ -363,9 +379,9 @@ typedef struct
 stateDiagram-v2
     [*] --> EMPTY : Factory Default / Erase
     
-    EMPTY --> PENDING_TEST : UART Firmware Upload (CRC OK)
-    VALID --> PENDING_TEST : Inactive Slot Overwritten via UART
-    BAD --> PENDING_TEST : Inactive Slot Overwritten via UART
+    VALID --> EMPTY : Marked EMPTY before an update erases the slot
+    BAD --> EMPTY : Marked EMPTY before an update erases the slot
+    EMPTY --> PENDING_TEST : UART upload, vector table + CRC OK
 
     state PENDING_TEST {
         [*] --> TrialBoot : Reset / Power Cycle
@@ -373,7 +389,7 @@ stateDiagram-v2
     }
 
     PENDING_TEST --> VALID : App Calls Metadata_MarkSlotValid()
-    PENDING_TEST --> BAD : Crash / Watchdog Timeout Reset (boot_attempts >= 1)
+    PENDING_TEST --> BAD : Reset before confirmation (watchdog, crash, power cut)
 
     VALID --> [*] : Normal Execution
     BAD --> [*] : Locked (Ignored during normal boot)
@@ -387,34 +403,34 @@ Upon MCU reset or power-on, the bootloader initializes basic clock and GPIO peri
 
 ```mermaid
 flowchart TD
-    Start(["MCU Reset / Power-On"]) --> InitHW["Initialize System Clock, GPIO, USART2"]
+    Start(["MCU Reset / Power-On"]) --> InitHW["Initialize Clock, GPIO, USART2<br/>Print reset cause (e.g. IWDG)"]
     InitHW --> BtnCheck{"User Button (B1 / PC13)<br/>Held Pressed?"}
-    
-    BtnCheck -- "Yes (Active LOW)" --> EnterCLI["Enter UART Bootloader Mode<br/>(Wait for CLI / GUI commands)"]
-    BtnCheck -- "No" --> ReadMeta["Read Metadata from Sector 4 (0x08010000)"]
-    
-    ReadMeta --> MetaValid{"Metadata Valid?<br/>(magic == 0xB00710AD)"}
-    MetaValid -- "No" --> InitDefault["Init Default Metadata<br/>Active = Slot A, State = VALID"] --> JumpA["Jump to Slot A (0x08020000)"]
-    
+
+    BtnCheck -- "Yes (Active LOW)" --> EnterCLI["Enter UART Bootloader Mode<br/>(no watchdog running)"]
+    BtnCheck -- "No" --> ReadMeta["Read newest valid metadata record<br/>(both banks)"]
+
+    ReadMeta --> MetaValid{"Valid record found?"}
+    MetaValid -- "No" --> TryAB["Try Slot A, then Slot B<br/>(vector table check only)"]
+
     MetaValid -- "Yes" --> EvaluateActive{"Active Slot State?"}
-    
-    EvaluateActive -- "VALID" --> JumpActive["Jump to Active Slot Application"]
-    
+
     EvaluateActive -- "PENDING_TEST" --> CheckAttempts{"boot_attempts == 0?"}
-    CheckAttempts -- "Yes (First Trial)" --> SetAttempt["Set boot_attempts = 1<br/>Write Metadata to Flash"] --> JumpTrial["Jump to Pending Slot Application"]
-    CheckAttempts -- "No (Crash / Watchdog Reset)" --> DoRollback["Execute Metadata_RollbackFromPending():<br/>1. Mark Active Slot = BAD<br/>2. Set Active Slot = Alternate Slot<br/>3. Set boot_attempts = 0<br/>4. Save Metadata"] --> CheckRollbackValid{"Alternate Slot<br/>VALID?"}
-    
-    CheckRollbackValid -- "Yes" --> JumpRollback["Jump to Fallback Valid Slot Application"]
-    CheckRollbackValid -- "No" --> PanicHalt["Halt & Blink LD2 (PA5)<br/>'NO VALID APP FOUND'"]
-    
-    EvaluateActive -- "BAD / EMPTY" --> CheckAlt{"Alternate Slot<br/>VALID?"}
-    CheckAlt -- "Yes" --> JumpAlt["Jump to Alternate Valid Slot"]
-    CheckAlt -- "No" --> PanicHalt
+    CheckAttempts -- "Yes (First Trial)" --> SetAttempt["Set boot_attempts = 1"] --> Boot["CRC check -> arm IWDG -> jump"]
+    CheckAttempts -- "No (reset before confirmation)" --> DoRollback["Metadata_RollbackFromPending():<br/>pending slot = BAD,<br/>active = other slot if it is VALID"]
+    DoRollback --> EvaluateValid{"Active Slot VALID?"}
+
+    EvaluateActive -- "VALID" --> EvaluateValid
+    EvaluateActive -- "BAD / EMPTY" --> Fallback
+    EvaluateValid -- "Yes" --> Boot
+    EvaluateValid -- "No" --> Fallback{"Other Slot VALID?"}
+    Boot -- "CRC or vector check fails" --> Fallback
+    Fallback -- "Yes" --> Boot2["CRC check -> arm IWDG -> jump to other slot"]
+    Fallback -- "No" --> PanicHalt["Blink LD2 (PA5)<br/>'NO VALID APP FOUND'"]
 ```
 
 ### Cortex-M Hardware Jump Implementation (`boot_jump.c`)
 
-When passing execution to an application slot, the bootloader performs clean hardware teardown:
+When passing execution to an application slot, the bootloader validates the vector table, arms the watchdog and tears down its own hardware state:
 
 ```c
 void jump_to_address(uint32_t app_address)
@@ -422,41 +438,25 @@ void jump_to_address(uint32_t app_address)
     uint32_t app_stack = *(volatile uint32_t *)app_address;
     uint32_t app_reset = *(volatile uint32_t *)(app_address + 4U);
 
-    /* 1. Sanity check Stack Pointer and Reset Vector */
-    if (!valid_stack_pointer(app_stack) || !valid_reset_handler(app_reset))
+    /* 1. MSP must be word-aligned and inside SRAM; the reset handler must be
+     *    a Thumb address inside the slot being booted. */
+    if (!valid_stack_pointer(app_stack) || !valid_reset_handler(app_reset, app_address))
         return;
 
-    /* 2. De-initialize HAL and peripherals */
+    /* 2. Arm the IWDG (~8 s). From here on the application must reload it. */
+    watchdog_start();
+
+    /* 3. De-initialize HAL, stop SysTick, disable and clear all NVIC interrupts */
     HAL_DeInit();
-
-    /* 3. Disable all interrupts */
     __disable_irq();
+    SysTick->CTRL = 0; SysTick->LOAD = 0; SysTick->VAL = 0;
+    for (uint32_t i = 0; i < 8; i++) { NVIC->ICER[i] = 0xFFFFFFFF; NVIC->ICPR[i] = 0xFFFFFFFF; }
 
-    /* 4. Disable SysTick timer and clear pending flag */
-    SysTick->CTRL = 0;
-    SysTick->LOAD = 0;
-    SysTick->VAL  = 0;
-
-    /* 5. Clear all pending NVIC interrupts */
-    for (uint32_t i = 0; i < 8; i++) {
-        NVIC->ICER[i] = 0xFFFFFFFF;
-        NVIC->ICPR[i] = 0xFFFFFFFF;
-    }
-
-    /* 6. Relocate Vector Table to Target Application Base */
+    /* 4. Relocate the vector table, load the application's MSP and jump */
     SCB->VTOR = app_address;
-
-    /* 7. Set Main Stack Pointer (MSP) */
     __set_MSP(app_stack);
-
-    /* 8. Re-enable interrupts */
     __enable_irq();
-
-    /* 9. Jump to Application Reset Handler */
-    app_entry_t app_entry = (app_entry_t)app_reset;
-    app_entry();
-
-    while (1); /* Unreachable */
+    ((app_entry_t)app_reset)();
 }
 ```
 
@@ -482,94 +482,82 @@ When Bootloader Mode is active, USART2 exposes an interactive command-line inter
 
 | Command | Arguments | Description |
 | :--- | :--- | :--- |
-| `info` | None | Prints bootloader version, MCU specs, flash memory mapping, and CRC engine status. |
-| `metainfo` | None | Dumps current metadata struct (active slot, slot states, binary sizes, CRCs, boot attempts). |
-| `update` | Stream | Initiates automatic firmware update into the **inactive slot** (expects 4-byte size + 4-byte CRC). |
-| `updateb` | Stream | Legacy update command forcing update targeting Slot B specifically. |
-| `jump` | None | Manually jumps to Application Slot A (`0x08020000`). |
-| `metainit` | None | Re-initializes Sector 4 metadata to factory defaults (Slot A active & valid). |
-| `flashtest` | None | Performs erase, write, and verify test on Sector 7 (`0x08060000`). |
-| `recvfile` | Stream | Tests raw UART packet streaming buffer without writing to application slots. |
+| `info` | None | Prints the flash map, image check and watchdog settings. |
+| `metainfo` | None | Prints the newest metadata record and the slot the next `update` will write. |
+| `update` | Stream | Firmware update (4-byte size, 4-byte CRC32, then ACK-paced 128-byte chunks). The target slot is chosen so that a `VALID` fallback image is always kept. |
+| `updateb` | Stream | Legacy: always writes Slot B (refused if Slot B holds the only `VALID` image). |
+| `jump` | None | Runs the normal boot selection (same as a reset without the button). |
+| `metainit` | None | Appends a default record (Slot A active & `VALID`, Slot B `EMPTY`). |
+| `recvtest` | 16 bytes | Receives 16 bytes and prints them. |
+| `recvfile` | Stream | Tests the ACK-paced transfer without writing flash. |
 | `ping` | None | Health check; responds with `pong`. |
 
 ### Example CLI Session
 
 ```text
 BOOTLOADER MODE ACTIVE
-Commands: ping, info, metainfo, metainit, flashtest, recvtest, writetest, recvfile, update, updateb, jump
-> info
-Bootloader: STM32F401RE custom bootloader
-Bootloader address: 0x08000000
-Bootloader size: 64 KB
-Metadata address: 0x08010000
-App Slot A address: 0x08020000
-App Slot A size: 128 KB
-App Slot B address: 0x08040000
-App Slot B size: 128 KB
-CRC check: ENABLED
-
+Commands: ping, info, metainfo, metainit, recvtest, recvfile, update, updateb, jump
 > metainfo
-Metadata: VALID
+Metadata: VALID (record #12)
 Active slot: SLOT_A
 Slot A state: VALID
 Slot B state: VALID
-Slot A size: 14336 bytes
-Slot B size: 14336 bytes
+Slot A size: 9532 bytes, CRC32: 0x1F0C33A2
+Slot B size: 9560 bytes, CRC32: 0x8E51D7C4
 Boot attempts: 0
+Next update target: SLOT_B
 ```
+
+(Sizes and CRCs are illustrative.)
 
 ---
 
 ## 13. Firmware Update Protocol
 
-The update protocol ensures synchronized, reliable binary transfer over UART between the host uploader (Python CLI/GUI) and the target STM32:
+The host waits for an acknowledgement after every chunk, so no byte can be lost while the bootloader is busy programming flash, and every receive in the bootloader has a timeout, so a lost byte ends the update with an error instead of hanging:
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Host as Host PC (Python Uploader)
     participant BL as STM32 Bootloader
-    participant FL as Internal Flash (STM32)
-    participant MT as Metadata Sector 4
+    participant FL as Internal Flash
+    participant MT as Metadata Log
 
-    Host->>BL: Command: "update\r"
-    BL-->>Host: "Current active slot: SLOT_A\r\nTarget update slot: SLOT_B\r\nSend file size as 4 bytes...\r\n"
-    
-    Host->>BL: Transmit 4-Byte Size (Little-Endian uint32_t)
-    BL-->>Host: "Received file size: 14336 bytes\r\nSend expected CRC32 as 4 bytes...\r\n"
-    
-    Host->>BL: Transmit 4-Byte CRC32 (Little-Endian uint32_t)
-    BL-->>Host: "Expected CRC32: 0x7E3A9102\r\nErasing Slot B...\r\n"
-    
-    BL->>FL: Erase Target Sector (Sector 6 for Slot B)
-    FL-->>BL: Sector Erase OK
-    BL-->>Host: "Slot B erase OK\r\nReceiving and writing firmware...\r\n"
-    
-    loop 128-Byte Chunk Stream
-        Host->>BL: Send 128-Byte Binary Packet
-        BL->>FL: Write 128-Byte Buffer to Flash
-        FL-->>BL: Flash Write OK
-        BL-->>Host: "Written X / Total bytes\r\n"
+    Host->>BL: "update\r"
+    BL-->>Host: "Target update slot: SLOT_B / Send file size as 4 bytes..."
+    Host->>BL: 4-byte size (little endian)
+    BL-->>Host: "Send expected CRC32 as 4 bytes..."
+    Host->>BL: 4-byte CRC32 (little endian)
+    BL->>MT: Mark target slot EMPTY
+    BL->>FL: Erase target sector
+    BL-->>Host: "Receiving and writing firmware..."
+
+    loop every 128-byte chunk (5 s timeout)
+        Host->>BL: chunk
+        BL->>FL: program chunk
+        BL-->>Host: ACK (0x06)  [NAK (0x15) + error text on failure]
     end
 
-    BL-->>Host: "Firmware write complete\r\n"
-    BL->>BL: Sanity Check Vector Table (SP in SRAM & Reset in Slot B)
-    
-    alt Vector Table Check Fails
-        BL-->>Host: "Invalid stack pointer / reset vector. Update rejected.\r\nUPDATE FAILED\r\n"
-    else Vector Table Valid
-        BL->>FL: Read back entire flashed binary & compute CRC32
-        FL-->>BL: Return actual CRC32
-        
-        alt CRC32 Mismatch
-            BL-->>Host: "CRC MISMATCH\r\nUpdate rejected. Metadata not changed.\r\nUPDATE FAILED\r\n"
-        else CRC32 Match OK
-            BL->>MT: Update Metadata (Slot B = PENDING_TEST, active_slot = SLOT_B, size, CRC)
-            MT-->>BL: Flash Write OK
-            BL-->>Host: "CRC OK\r\nMetadata update OK\r\nUPDATE PASSED\r\n"
-        end
+    BL->>BL: Check vector table (MSP in SRAM, reset handler in target slot)
+    BL->>FL: Read back image, compute CRC32
+    alt CRC32 matches
+        BL->>MT: target = PENDING_TEST, active, size + CRC stored
+        BL-->>Host: "UPDATE PASSED"
+    else any check fails
+        BL-->>Host: "... UPDATE FAILED" (target slot stays EMPTY)
     end
 ```
+
+### Choosing the target slot
+
+| Active slot state | Other slot state | `update` writes | Why |
+| :--- | :--- | :--- | :--- |
+| `VALID` | any | the other slot | the running image stays as fallback |
+| not `VALID` | `VALID` | the active slot | keep the only known-good image |
+| not `VALID` | not `VALID` | the other slot | no known-good image to protect |
+
+An update is always refused if it would erase the only `VALID` image.
 
 ---
 
@@ -614,111 +602,109 @@ expected_crc = binascii.crc32(firmware_bytes) & 0xFFFFFFFF
 ```
 
 > [!NOTE]
-> If a CRC mismatch occurs, the bootloader completely discards the update and **leaves the metadata unchanged**. The previously active firmware continues to boot normally on next reset.
+> If a CRC mismatch occurs, the update is rejected and the target slot stays marked `EMPTY` (it was marked before it was erased). The other slot and the active slot pointer are untouched, so the previous firmware keeps booting.
 
 ---
 
 ## 15. Pre-Boot Integrity & Vector Sanity Checks
 
-Before accepting newly written firmware or jumping into an application, the bootloader validates the binary's Cortex-M vector table located at the slot's base address:
+Before accepting newly written firmware **and before every jump**, the bootloader validates the image:
 
-1. **Initial Stack Pointer (Word 0):** Must point to a valid SRAM address within the STM32F401RE 96 KB boundary (`0x20000000` to `0x20018000`).
-2. **Reset Handler Address (Word 1):** Must point within the targeted application slot partition and have the Thumb-mode bit set (odd address / LSB = 1).
-
-```c
-static int is_valid_stack_pointer(uint32_t sp)
-{
-    return (sp >= 0x20000000U) && (sp <= 0x20018000U);
-}
-
-static int is_valid_reset_vector_for_slot(uint32_t reset_vector, uint32_t slot_addr, uint32_t slot_size)
-{
-    return (reset_vector >= slot_addr) && (reset_vector < (slot_addr + slot_size));
-}
-```
+1. **Initial Stack Pointer (word 0):** word-aligned and inside SRAM (`0x20000000` to `0x20018000`).
+2. **Reset Handler (word 1):** Thumb address (bit 0 set) inside the slot being written or booted. This rejects an image linked for the other slot.
+3. **CRC32 before boot:** if the metadata holds a size and CRC for the slot, the bootloader recomputes the CRC over the flash and refuses to boot on a mismatch (it then tries the other `VALID` slot). Images flashed with the debugger have no stored size (0) and skip this check.
 
 ```text
-Target slot: SLOT_B
 Target address: 0x08040000
-First word (MSP):   0x20018000  -> [VALID SRAM]
-Reset vector:       0x080402FD  -> [VALID SLOT B]
+Stack pointer: 0x20018000
+Reset vector:  0x080402FD
+...
+SLOT_B: CRC OK (0x8E51D7C4)
+Booting SLOT_B (IWDG armed, ~8 s timeout)
 ```
 
 ---
 
 ## 16. Application Self-Confirmation Mechanism
 
-When a new image is flashed, the bootloader marks the slot state as **`PENDING_TEST`** and resets `boot_attempts = 0`. The application must verify its own health and confirm itself during startup.
-
-### Application Self-Confirmation Code Example
-In `main.c` of the application project (`app_1` or `app_2`), call the metadata confirmation API after peripheral initialization:
+When a new image is flashed, the bootloader marks the slot **`PENDING_TEST`** and resets `boot_attempts = 0`. The application must reload the watchdog and confirm itself during startup:
 
 ```c
-/* Read current bootloader metadata */
+/* The bootloader armed the IWDG before jumping here: reload it regularly. */
+static void watchdog_kick(void)
+{
+    IWDG->KR = 0xAAAAU;
+}
+
+/* After the application's own health checks have passed: */
 boot_metadata_t metadata;
 Metadata_Read(&metadata);
 
-/* Confirm Slot B if running in trial mode */
 if (metadata.active_slot == BOOT_SLOT_B &&
     metadata.slot_b_state == SLOT_STATE_PENDING_TEST)
 {
-    printf("Application healthy. Confirming Slot B as VALID...\r\n");
-    Metadata_MarkSlotBValid();
+    Metadata_MarkSlotValid(BOOT_SLOT_B);
 }
 ```
 
-Once `Metadata_MarkSlot*Valid()` writes to Sector 4, the state transitions from `PENDING_TEST` &rarr; `VALID`, and the firmware is permanently trusted.
+`Metadata_MarkSlotValid()` appends a record that moves the slot from `PENDING_TEST` to `VALID`. The demo applications confirm after a fixed 3 s delay; a real product would confirm only after its self-tests pass.
+
+> [!WARNING]
+> Because the bootloader always arms the IWDG, **every application must reload it** (at least every ~5 s, allowing for LSI clock tolerance). An application that never reloads it will be reset about 8 s after it starts.
 
 ---
 
 ## 17. Automated Watchdog Rollback Flow
 
-If an updated firmware contains fatal bugs (e.g., memory corruption, infinite loops, bus faults) that prevent it from executing self-confirmation, the **Independent Watchdog (IWDG)** forces an automated rollback:
+If an updated firmware hangs or crashes before confirming itself, the watchdog armed by the bootloader resets the MCU and the bootloader rolls back:
 
 ```mermaid
 flowchart TD
     subgraph STAGE1["1. Firmware Staging"]
-        A1["New Firmware Flashed to Inactive Slot"] --> A2["Metadata Updated: Slot = PENDING_TEST, Active = New Slot"]
+        A1["New firmware written + CRC OK"] --> A2["Slot = PENDING_TEST, active = new slot"]
     end
 
-    subgraph STAGE2["2. First Trial Boot"]
-        A2 --> B1["MCU Reset -> Bootloader Starts"]
-        B1 --> B2["Bootloader detects PENDING_TEST with boot_attempts == 0"]
-        B2 --> B3["Bootloader sets boot_attempts = 1 in Metadata"]
-        B3 --> B4["Bootloader Jumps to New Application"]
-        B4 --> B5["Application Starts & Initializes IWDG Watchdog"]
-        B5 --> B6["Application Hangs / Crashes (Fails to confirm)"]
-        B6 --> B7["IWDG Watchdog Timer Expires -> Triggers MCU Reset"]
+    subgraph STAGE2["2. Trial Boot"]
+        A2 --> B1["Reset -> bootloader sees PENDING_TEST, boot_attempts == 0"]
+        B1 --> B2["boot_attempts = 1"]
+        B2 --> B3["CRC check -> arm IWDG (~8 s) -> jump"]
+        B3 --> B4["Application hangs / crashes before confirming"]
+        B4 --> B5["IWDG not reloaded -> MCU reset"]
     end
 
-    subgraph STAGE3["3. Automated Recovery"]
-        B7 --> C1["MCU Reset -> Bootloader Starts Again"]
-        C1 --> C2["Bootloader detects PENDING_TEST with boot_attempts == 1"]
-        C2 --> C3["Bootloader Executes Metadata_RollbackFromPending():<br/>• Marks Faulty Slot = BAD<br/>• Switches Active Slot back to Previous VALID Slot<br/>• Resets boot_attempts = 0"]
-        C3 --> C4["Bootloader Jumps to Known-Good VALID Application"]
-        C4 --> C5["Device Restores Full Normal Operation"]
+    subgraph STAGE3["3. Rollback"]
+        B5 --> C1["Bootloader prints 'Reset cause: IWDG'"]
+        C1 --> C2["PENDING_TEST with boot_attempts == 1"]
+        C2 --> C3["Metadata_RollbackFromPending():<br/>slot = BAD, active = previous VALID slot"]
+        C3 --> C4["CRC check -> arm IWDG -> boot previous firmware"]
     end
 ```
 
-### Rollback Console Telemetry
+Any reset before confirmation counts as a failed trial (watchdog, HardFault followed by a reset, power cut, or pressing RESET).
+
+### Reproducing the rollback
+
+1. Set `#define APP2_SIMULATE_FAULT 1` in `app_2/app_2/Core/Src/main.c` and build `app_2.bin`. This build hangs before confirming and stops reloading the watchdog.
+2. With Slot A active and `VALID`, upload it (it goes to Slot B) and reset.
+3. Expected console output (abridged):
 
 ```text
+APP2: SIMULATED FAULT - hanging without confirming or reloading the watchdog
+                      (about 8 s later)
 BOOTLOADER START
-No button press detected
-Booting selected slot from metadata
-Metadata valid
+Reset cause: IWDG PIN
+The application stopped reloading the watchdog.
 Active slot: SLOT_B
-Slot A state: VALID
 Slot B state: PENDING_TEST
 Boot attempts: 1
-Slot B pending test failed. Rolling back...
+SLOT_B did not confirm itself after its trial boot (crash, hang or watchdog reset).
+Rolling back...
 Rollback metadata update OK
-Metadata: VALID
 Active slot: SLOT_A
 Slot A state: VALID
 Slot B state: BAD
-Boot attempts: 0
-Booting rollback Slot A
+SLOT_A: ...
+Booting SLOT_A (IWDG armed, ~8 s timeout)
 ```
 
 ---
@@ -730,96 +716,99 @@ The repository provides two Python host update utilities under `tools/`:
 ### 1. Tkinter GUI Uploader (`tools/gui_uploader.py`)
 Features an intuitive desktop UI designed for easy flashing and real-time telemetry:
 * Automatic serial port discovery and baud rate selection.
-* **Read Metadata** button: Queries bootloader, displays active/target slot, and automatically recommends `app_1.bin` or `app_2.bin`.
-* Real-time file size inspection and CRC32 computation.
-* Live console monitor streaming bootloader feedback and error diagnostics.
+* **Read Metadata** button: sends `metainfo` and shows the slot the bootloader will write next (`Next update target`), and recommends `app_1.bin` or `app_2.bin` accordingly.
+* File size and CRC32 computation, ACK-paced upload with progress.
+* Live console showing bootloader output and errors.
 
 ```bash
 python tools/gui_uploader.py
 ```
 
-### 2. Headless CLI Uploader (`tools/uart_update.py`)
-A lightweight, scriptable command-line flasher suitable for continuous integration (CI/CD) pipelines and automated test harnesses:
+### 2. Command-Line Uploader (`tools/uart_update.py`)
+A scriptable uploader for automated tests:
 
 ```bash
-python tools/uart_update.py
+python tools/uart_update.py COM8 app_2/app_2/Debug/app_2.bin
 ```
 
 ---
 
 ## 19. Firmware Selection & Slot Matching
 
-Because each slot has a distinct flash origin, the host uploader must send the binary compiled for the target inactive slot:
+Because each slot has a distinct flash origin, the uploaded binary must be the one linked for the target slot:
 
-| Current Active Slot | Target Inactive Slot | Required Firmware Binary | Linker Flash Origin |
-| :---: | :---: | :---: | :---: |
-| **Slot A** (`0x08020000`) | **Slot B** | `app_2.bin` | `0x08040000` |
-| **Slot B** (`0x08040000`) | **Slot A** | `app_1.bin` | `0x08020000` |
+| Target slot | Required firmware binary | Linker flash origin |
+| :---: | :---: | :---: |
+| **Slot A** | `app_1.bin` | `0x08020000` |
+| **Slot B** | `app_2.bin` | `0x08040000` |
 
 > [!TIP]
-> The GUI uploader automatically inspects the target slot from metadata and highlights the recommended binary to eliminate operator error.
+> Run **Read Metadata** first: the GUI then knows the target slot and warns if the selected file does not match. The bootloader rejects an image linked for the wrong slot anyway (reset handler outside the slot).
 
 ---
 
 ## 20. Verification & Demo Test Cases
 
-The bootloader was verified against four rigorous test cases:
+### Host-side tests (run on a PC)
 
-```mermaid
-flowchart TD
-    subgraph TESTS["Bootloader Verification Matrix"]
-        T1["<b>Test 1: Slot A -> Slot B Update</b><br/>Upload app_2.bin | CRC OK | Boots Slot B | Confirms VALID"]
-        T2["<b>Test 2: Slot B -> Slot A Update</b><br/>Upload app_1.bin | CRC OK | Boots Slot A | Confirms VALID"]
-        T3["<b>Test 3: Faulty Firmware Rollback</b><br/>Upload buggy app | Hangs before confirmation | IWDG Reset | Rollback to Slot A"]
-        T4["<b>Test 4: Corrupted Binary Rejection</b><br/>Corrupt 1 byte | CRC Mismatch | Flash Rejected | Metadata Unchanged"]
-    end
-```
+`tests/host/test_metadata.c` compiles the real `metadata_if.c` against a fake flash and checks 7,000 writes across bank switches, a power cut after every possible number of programmed words, power cuts during a sector erase, and the slot state machine. See `tests/host/README.md`.
 
-### Test Case Results Summary
+### Hardware test plan
 
-| # | Test Scenario | Input / Action | Observed Result | Status |
-| :-: | :--- | :--- | :--- | :-: |
-| **1** | Normal Update: Slot A &rarr; B | Upload `app_2.bin` while Slot A is active | Slot B programmed &rarr; `PENDING_TEST` &rarr; Boots Slot B &rarr; Marked `VALID` | **PASSED** |
-| **2** | Normal Update: Slot B &rarr; A | Upload `app_1.bin` while Slot B is active | Slot A programmed &rarr; `PENDING_TEST` &rarr; Boots Slot A &rarr; Marked `VALID` | **PASSED** |
-| **3** | Fault Injection & Watchdog Rollback | Upload buggy firmware that hangs in a loop | Trial boots &rarr; IWDG reset fires &rarr; Bootloader detects `boot_attempts=1` &rarr; Marks `BAD` &rarr; Boots Slot A | **PASSED** |
-| **4** | Corrupted Binary Rejection | Invert single byte in binary after CRC generation | Bootloader detects `CRC MISMATCH` &rarr; Rejects update &rarr; Keeps previous metadata | **PASSED** |
+| # | Test Scenario | Action | Expected Result |
+| :-: | :--- | :--- | :--- |
+| **1** | Normal update A &rarr; B | Upload `app_2.bin` while Slot A is active | Slot B `PENDING_TEST` &rarr; trial boot &rarr; confirms `VALID` |
+| **2** | Normal update B &rarr; A | Upload `app_1.bin` while Slot B is active | Slot A `PENDING_TEST` &rarr; trial boot &rarr; confirms `VALID` |
+| **3** | Watchdog rollback | Upload `app_2.bin` built with `APP2_SIMULATE_FAULT 1` | IWDG reset after ~8 s &rarr; Slot B `BAD` &rarr; Slot A boots |
+| **4** | Corrupted binary | Change one byte of the binary after computing its CRC | `CRC MISMATCH` &rarr; update rejected &rarr; previous firmware keeps booting |
+| **5** | Power cut during update | Unplug USB while chunks are being sent | Target slot stays `EMPTY`; previous firmware boots |
+| **6** | Wrong-slot binary | Upload `app_1.bin` when Slot B is the target | Rejected: reset vector outside target slot |
+
+Tests 1, 2 and 4 passed on hardware with the previous firmware version. **The current version (watchdog, metadata log, ACK protocol) still has to be re-run on the board.**
 
 ---
 
 ## 21. Completed Features
 
-- [x] Custom Cortex-M4 Bootloader linked at `0x08000000` (64 KB).
-- [x] Dual symmetric application slots: Slot A (`0x08020000`) and Slot B (`0x08040000`).
-- [x] Dedicated persistent Flash metadata storage in Sector 4 (`0x08010000`).
-- [x] Hardware push-button bootloader entry (`PC13` active LOW during reset).
-- [x] Interactive UART command-line interface running at 115200 baud.
-- [x] Automatic inactive slot targeting during firmware updates.
-- [x] Low-level flash sector erase and buffer programming drivers.
-- [x] End-to-end IEEE 802.3 CRC32 firmware integrity verification.
-- [x] Vector Table pre-boot sanity check (MSP in SRAM & Reset vector within slot).
-- [x] `PENDING_TEST` probationary trial boot staging.
-- [x] Application self-confirmation API (`Metadata_MarkSlot*Valid`).
-- [x] Automated Hardware Watchdog (IWDG) rollback upon trial boot failure.
-- [x] Python terminal flasher (`tools/uart_update.py`).
-- [x] Python Tkinter GUI flasher with slot recommendation and telemetry (`tools/gui_uploader.py`).
+- [x] Custom Cortex-M4 bootloader linked at `0x08000000` (64 KB).
+- [x] Dual application slots: Slot A (`0x08020000`) and Slot B (`0x08040000`).
+- [x] Power-loss-safe metadata: append-only CRC-protected log over sectors 4 and 7.
+- [x] Push-button bootloader entry (`PC13` active LOW during reset).
+- [x] UART command-line interface at 115200 baud.
+- [x] Update target chosen so a `VALID` fallback is always kept.
+- [x] ACK-paced transfer with timeouts on every receive.
+- [x] CRC32 check on update and before every boot.
+- [x] Vector table check (MSP in SRAM, Thumb reset handler inside the slot).
+- [x] `PENDING_TEST` trial boot with application self-confirmation (`Metadata_MarkSlotValid`).
+- [x] IWDG armed by the bootloader before every jump; rollback after a failed trial.
+- [x] Reset-cause reporting (IWDG, power-on, pin, software...).
+- [x] Python command-line and Tkinter GUI uploaders.
+- [x] Host tests for the metadata log with injected power cuts.
 
 ---
 
-## 22. Future Roadmap
+## 22. Known Limitations & Future Roadmap
 
-Planned enhancements for future revisions:
+**Known limitations**
 
-* **Cryptographic Signature Verification:** Asymmetric ECDSA (secp256r1) or Ed25519 image signatures to prevent unauthorized firmware execution.
-* **Encrypted Firmware Delivery:** AES-128/256-GCM encrypted binary stream decrypted on-the-fly during flash write.
-* **Firmware Header Structure:** Standardized 64-byte binary header containing semantic version numbers, build timestamp, target hardware ID, and signature.
-* **Anti-Rollback Security:** Monotonic hardware counters to block downgrades to vulnerable firmware versions.
-* **Redundant Metadata Mirroring:** Dual-sector metadata mirroring (ping-pong sectors) with power-loss fault tolerance.
-* **Transport Extensibility:** Modular transport layer supporting CAN bus, USB DFU, and BLE update streams.
+* **No authentication:** CRC32 only detects accidental corruption. Anyone with UART access in bootloader mode can install any firmware. The project is "secure" in the sense of fail-safe, not tamper-proof.
+* **Bootloader is not protected:** flash write protection / readout protection (RDP) are not configured, so the bootloader itself can be overwritten by an application or a debugger.
+* **One trial boot:** a single reset before confirmation (even a manual one) marks the new image `BAD`.
+* **Demo confirmation:** the demo apps confirm themselves after a fixed delay rather than after real self-tests.
+* **Shared code by copy:** `metadata_if.[ch]` is copied into each project (checked by `tools/check_shared_files.py`).
+
+**Roadmap**
+
+* **Signature verification:** Ed25519 or ECDSA (P-256) image signatures checked before an image is marked `PENDING_TEST` and before boot.
+* **Firmware header:** version, build ID, target slot and signature in a fixed header.
+* **Anti-rollback:** refuse images older than a stored minimum version.
+* **Flash protection:** write-protect the bootloader sectors and enable RDP level 1.
+* **Transport extensibility:** CAN, USB DFU or BLE in addition to UART.
 
 ---
 
 ## 23. Summary
 
-This project implements a complete, robust, and industry-aligned **Fail-Safe A/B Bootloader** on the STM32F401RE microcontroller. By combining dual-bank flash staging, pre-boot vector validation, CRC32 checksumming, trial execution, and automated watchdog recovery, the system guarantees uninterrupted device availability even in the face of communication drops or flawed firmware releases.
+This project implements a fail-safe **A/B bootloader** on the STM32F401RE. Dual-slot staging, vector table checks, CRC32 on update and boot, a single trial boot guarded by the independent watchdog, and a power-loss-safe metadata log together keep a known-good firmware bootable when an update is interrupted, corrupted or crashes before it confirms itself.
 
 ---

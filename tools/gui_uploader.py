@@ -9,6 +9,8 @@ import struct
 import binascii
 from pathlib import Path
 
+from uart_update import send_firmware
+
 
 BAUD = 115200
 CHUNK_SIZE = 128
@@ -244,29 +246,24 @@ class BootloaderUploaderGUI:
 
                 response = self.read_serial_for_seconds(ser, 3)
 
-            if "Active slot: SLOT_A" in response:
-                self.active_slot = "SLOT_A"
-                self.target_slot = "SLOT_B"
+            target = None
+            if "Next update target: SLOT_A" in response:
+                target = "SLOT_A"
+            elif "Next update target: SLOT_B" in response:
+                target = "SLOT_B"
 
-                self.active_slot_label.config(text="Active slot: SLOT_A")
-                self.target_slot_label.config(text="Target slot: SLOT_B")
-                self.recommend_label.config(text="Recommended firmware: app_2.bin")
+            if target is not None:
+                self.active_slot = "SLOT_A" if "Active slot: SLOT_A" in response else "SLOT_B"
+                self.target_slot = target
+                firmware_name = "app_1.bin" if target == "SLOT_A" else "app_2.bin"
 
-                self.log_write("\nDetected active slot: SLOT_A\n")
-                self.log_write("Next update target: SLOT_B\n")
-                self.log_write("Choose firmware: app_2.bin\n\n")
+                self.active_slot_label.config(text=f"Active slot: {self.active_slot}")
+                self.target_slot_label.config(text=f"Target slot: {target}")
+                self.recommend_label.config(text=f"Recommended firmware: {firmware_name}")
 
-            elif "Active slot: SLOT_B" in response:
-                self.active_slot = "SLOT_B"
-                self.target_slot = "SLOT_A"
-
-                self.active_slot_label.config(text="Active slot: SLOT_B")
-                self.target_slot_label.config(text="Target slot: SLOT_A")
-                self.recommend_label.config(text="Recommended firmware: app_1.bin")
-
-                self.log_write("\nDetected active slot: SLOT_B\n")
-                self.log_write("Next update target: SLOT_A\n")
-                self.log_write("Choose firmware: app_1.bin\n\n")
+                self.log_write(f"\nDetected active slot: {self.active_slot}\n")
+                self.log_write(f"Next update target (decided by bootloader): {target}\n")
+                self.log_write(f"Choose firmware: {firmware_name}\n\n")
 
             elif "Metadata: INVALID" in response:
                 self.active_slot = None
@@ -385,20 +382,16 @@ class BootloaderUploaderGUI:
 
                 self.log_write("\nSending firmware bytes...\n")
 
-                total = len(self.firmware_data)
-                last_percent_printed = -1
+                last_percent = [-10]
 
-                for i in range(0, total, CHUNK_SIZE):
-                    chunk = self.firmware_data[i:i + CHUNK_SIZE]
-                    ser.write(chunk)
-                    ser.flush()
-                    time.sleep(0.005)
+                def progress(done, total):
+                    percent = int(done * 100 / total)
+                    if percent >= last_percent[0] + 10 or done == total:
+                        last_percent[0] = percent
+                        self.log_write(f"GUI progress: {percent}% acknowledged\n")
 
-                    percent = int(((i + len(chunk)) * 100) / total)
-
-                    if percent >= last_percent_printed + 10:
-                        last_percent_printed = percent
-                        self.log_write(f"GUI progress: {percent}%\n")
+                if not send_firmware(ser, self.firmware_data, progress):
+                    self.log_write("\nERROR: bootloader did not acknowledge a chunk (NAK or timeout).\n")
 
                 self.log_write("\nWaiting for final bootloader response...\n\n")
 
@@ -454,4 +447,4 @@ class BootloaderUploaderGUI:
 if __name__ == "__main__":
     root = tk.Tk()
     app = BootloaderUploaderGUI(root)
-    root.mainloop()
+    root.mainloop()

@@ -1,16 +1,37 @@
-import serial
-import time
-import struct
-from pathlib import Path
+"""Command-line firmware uploader for the STM32 A/B bootloader.
+
+Usage:
+    python uart_update.py COM8 app_2/app_2/Debug/app_2.bin
+
+The board must already be in bootloader mode (hold USER, press RESET).
+Every 128-byte chunk is acknowledged by the bootloader (ACK 0x06) before the
+next one is sent, so no data can be lost while flash is being programmed.
+"""
+import argparse
 import binascii
+import struct
+import sys
+import time
+from pathlib import Path
 
-PORT = "COM8"
+import serial
+
 BAUD = 115200
+CHUNK_SIZE = 128          # must match UPDATE_CHUNK_SIZE in the bootloader
+ACK = 0x06
+NAK = 0x15
+CHUNK_TIMEOUT_S = 10      # erase is done before the first chunk, so this only covers one chunk
 
-APP_BIN_PATH = "app_2/app_2/Debug/app_2.bin"
+FINAL_RESULTS = [
+    "UPDATE PASSED",
+    "CRC MISMATCH",
+    "Update rejected",
+    "Metadata update FAILED",
+    "UPDATE FAILED",
+]
 
 
-def read_until_text(ser, expected_text, timeout=20):
+def read_until_any_text(ser, expected_texts, timeout):
     end_time = time.time() + timeout
     received_text = ""
 
@@ -19,136 +40,127 @@ def read_until_text(ser, expected_text, timeout=20):
 
         if data:
             text = data.decode(errors="ignore")
-            print(text, end="")
-            received_text += text
-
-            if expected_text in received_text:
-                return True
-
-        time.sleep(0.02)
-
-    return False
-
-
-def read_until_any_text(ser, expected_texts, timeout=30):
-    end_time = time.time() + timeout
-    received_text = ""
-
-    while time.time() < end_time:
-        data = ser.read(ser.in_waiting or 1)
-
-        if data:
-            text = data.decode(errors="ignore")
-            print(text, end="")
+            print(text, end="", flush=True)
             received_text += text
 
             for expected in expected_texts:
                 if expected in received_text:
                     return expected
 
-        time.sleep(0.02)
-
     return None
 
 
-def read_for_a_bit(ser, seconds=2):
-    end_time = time.time() + seconds
+def wait_for_ack(ser, timeout=CHUNK_TIMEOUT_S):
+    """Returns True on ACK, False on NAK or timeout. Prints any text in between."""
+    end_time = time.time() + timeout
 
     while time.time() < end_time:
-        data = ser.read(ser.in_waiting or 1)
+        data = ser.read(1)
 
-        if data:
-            print(data.decode(errors="ignore"), end="")
+        if not data:
+            continue
 
-        time.sleep(0.05)
+        if data[0] == ACK:
+            return True
+
+        if data[0] == NAK:
+            return False
+
+        print(data.decode(errors="ignore"), end="", flush=True)
+
+    return False
 
 
-def main():
-    app_path = Path(APP_BIN_PATH)
+def send_firmware(ser, firmware, progress=None):
+    """Sends the image chunk by chunk, waiting for an ACK after each one."""
+    total = len(firmware)
 
-    if not app_path.exists():
-        print(f"ERROR: Firmware not found: {app_path}")
-        return
+    for offset in range(0, total, CHUNK_SIZE):
+        ser.write(firmware[offset:offset + CHUNK_SIZE])
+        ser.flush()
 
-    firmware = app_path.read_bytes()
-    file_size = len(firmware)
+        if not wait_for_ack(ser):
+            print(f"\nERROR: no ACK for the chunk at offset {offset}")
+            return False
 
+        if progress:
+            progress(min(offset + CHUNK_SIZE, total), total)
+
+    return True
+
+
+def upload(port, firmware_path, baud=BAUD):
+    firmware = Path(firmware_path).read_bytes()
     expected_crc = binascii.crc32(firmware) & 0xFFFFFFFF
 
-    print(f"Opening {PORT} at {BAUD} baud...")
-    print(f"Firmware: {app_path}")
-    print(f"File size: {file_size} bytes")
+    print(f"Firmware: {firmware_path}")
+    print(f"File size: {len(firmware)} bytes")
     print(f"Expected CRC32: 0x{expected_crc:08X}")
+    print(f"Opening {port} at {baud} baud...")
 
-    with serial.Serial(PORT, BAUD, timeout=1) as ser:
-        time.sleep(2)
-
-        print("\nReading bootloader output...")
-        read_for_a_bit(ser, 1)
+    with serial.Serial(port, baud, timeout=0.2) as ser:
+        time.sleep(1)
+        ser.reset_input_buffer()
 
         print("\nSending command: update")
         ser.write(b"update\r")
         ser.flush()
 
-        if not read_until_text(ser, "Send file size as 4 bytes", timeout=5):
-            print("\nERROR: Bootloader did not ask for file size")
-            return
+        step = read_until_any_text(ser, ["Send file size as 4 bytes"] + FINAL_RESULTS, timeout=5)
+        if step != "Send file size as 4 bytes":
+            print("\nERROR: bootloader did not ask for the file size")
+            return False
 
-        print("\nSending file size...")
-        ser.write(struct.pack("<I", file_size))
+        ser.write(struct.pack("<I", len(firmware)))
         ser.flush()
 
-        if not read_until_text(ser, "Send expected CRC32 as 4 bytes", timeout=5):
-            print("\nERROR: Bootloader did not ask for CRC32")
-            return
+        step = read_until_any_text(ser, ["Send expected CRC32 as 4 bytes"] + FINAL_RESULTS, timeout=5)
+        if step != "Send expected CRC32 as 4 bytes":
+            print("\nERROR: bootloader did not ask for the CRC32")
+            return False
 
-        print("\nSending expected CRC32...")
         ser.write(struct.pack("<I", expected_crc))
         ser.flush()
 
-        if not read_until_text(ser, "Receiving and writing firmware", timeout=30):
-            print("\nERROR: Bootloader did not become ready to receive firmware")
-            return
+        # Sector erase of 128 KB takes 1-2 s.
+        step = read_until_any_text(ser, ["Receiving and writing firmware"] + FINAL_RESULTS, timeout=30)
+        if step != "Receiving and writing firmware":
+            print("\nERROR: bootloader did not become ready to receive firmware")
+            return False
 
-        print("\nSending firmware bytes...")
+        print("\nSending firmware...")
 
-        chunk_size = 128
+        def progress(done, total):
+            if done == total or done % 8192 == 0:
+                print(f"\n[host] {done}/{total} bytes acknowledged", flush=True)
 
-        for i in range(0, file_size, chunk_size):
-            chunk = firmware[i:i + chunk_size]
-            ser.write(chunk)
-            ser.flush()
-            time.sleep(0.005)
+        if not send_firmware(ser, firmware, progress):
+            read_until_any_text(ser, FINAL_RESULTS, timeout=3)
+            return False
 
-        print("\nWaiting for bootloader response...\n")
+        result = read_until_any_text(ser, FINAL_RESULTS, timeout=30)
 
-        result = read_until_any_text(
-            ser,
-            [
-                "UPDATE PASSED",
-                "CRC MISMATCH",
-                "Update rejected",
-                "UPDATE FAILED",
-                "Metadata update FAILED"
-            ],
-            timeout=60
-        )
+    if result == "UPDATE PASSED":
+        print("\nFirmware upload completed successfully. Reset the board to start the new image.")
+        return True
 
-        if result == "UPDATE PASSED":
-            print("\nFirmware upload completed successfully.")
-        elif result == "CRC MISMATCH":
-            print("\nERROR: CRC mismatch. Firmware was rejected.")
-        elif result == "Update rejected":
-            print("\nERROR: Update rejected by bootloader.")
-        elif result == "UPDATE FAILED":
-            print("\nERROR: Update failed.")
-        elif result == "Metadata update FAILED":
-            print("\nERROR: Firmware written, but metadata update failed.")
-        else:
-            print("\nERROR: No final bootloader response received.")
+    print(f"\nERROR: {result or 'no final response from the bootloader'}")
+    return False
 
-        print("\nDone.")
+
+def main():
+    parser = argparse.ArgumentParser(description="Upload firmware to the STM32 A/B bootloader")
+    parser.add_argument("port", help="serial port, e.g. COM8 or /dev/ttyACM0")
+    parser.add_argument("firmware", help="path to the .bin built for the target slot")
+    parser.add_argument("--baud", type=int, default=BAUD)
+    args = parser.parse_args()
+
+    if not Path(args.firmware).exists():
+        print(f"ERROR: firmware not found: {args.firmware}")
+        return 1
+
+    return 0 if upload(args.port, args.firmware, args.baud) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

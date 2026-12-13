@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Bad Slot B test application for watchdog rollback
+  * @brief          : Slot B test application (set APP2_SIMULATE_FAULT to test rollback)
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -22,11 +22,30 @@ static void MX_USART2_UART_Init(void);
 
 /* USER CODE BEGIN 0 */
 
+/*
+ * 0: normal application - confirms itself and keeps the watchdog alive.
+ * 1: faulty application - hangs before confirming itself and stops reloading
+ *    the watchdog. The IWDG resets the MCU after ~8 s and the bootloader
+ *    marks Slot B BAD and rolls back to Slot A.
+ */
+#ifndef APP2_SIMULATE_FAULT
+#define APP2_SIMULATE_FAULT 0
+#endif
+
 int __io_putchar(int ch)
 {
     HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
     return ch;
 }
+
+/* The bootloader starts the independent watchdog (IWDG, ~8 s) before jumping
+ * here. It cannot be stopped, so the application must reload it regularly.
+ * Writing 0xAAAA is harmless if the watchdog is not running (e.g. debugger). */
+static void watchdog_kick(void)
+{
+    IWDG->KR = 0xAAAAU;
+}
+
 static void confirm_slot_b_boot(void)
 {
     boot_metadata_t metadata;
@@ -45,7 +64,7 @@ static void confirm_slot_b_boot(void)
         printf("APP2: Slot B is pending test\r\n");
         printf("APP2: Confirming Slot B boot...\r\n");
 
-        if (Metadata_MarkSlotBValid() == HAL_OK)
+        if (Metadata_MarkSlotValid(BOOT_SLOT_B) == HAL_OK)
         {
             printf("APP2: Slot B marked VALID\r\n");
         }
@@ -79,27 +98,34 @@ int main(void)
 
   /* USER CODE BEGIN 2 */
 
-  HAL_Delay(1000);
+  watchdog_kick();
 
   printf("\r\nAPP SLOT B RUNNING\r\n");
   printf("APP2: SLOT B STARTED\r\n");
 
+#if APP2_SIMULATE_FAULT
+  printf("APP2: SIMULATED FAULT - hanging without confirming or reloading the watchdog\r\n");
+
+  while (1)
+  {
+      /* Stuck: no watchdog_kick(), no confirmation. The IWDG resets the MCU. */
+  }
+#endif
+
+  /* A real application would run its self-tests here and only confirm
+   * itself if they pass. */
   HAL_Delay(3000);
+  watchdog_kick();
 
   confirm_slot_b_boot();
 
   while (1)
   {
+      watchdog_kick();
       HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
       printf("HELLO FROM SLOT B\r\n");
       HAL_Delay(1000);
   }
-
-  /*
-   * Do not call Metadata_MarkSlotBValid().
-   * Do not refresh the watchdog.
-   * The watchdog should reset the MCU.
-   */
 
   /* USER CODE END 2 */
 }

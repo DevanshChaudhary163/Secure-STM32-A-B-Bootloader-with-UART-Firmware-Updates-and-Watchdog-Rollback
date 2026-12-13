@@ -64,6 +64,15 @@ int __io_putchar(int ch)
     HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
     return ch;
 }
+
+/* The bootloader starts the independent watchdog (IWDG, ~8 s) before jumping
+ * here. It cannot be stopped, so the application must reload it regularly.
+ * Writing 0xAAAA is harmless if the watchdog is not running (e.g. debugger). */
+static void watchdog_kick(void)
+{
+    IWDG->KR = 0xAAAAU;
+}
+
 static void confirm_slot_a_boot(void)
 {
     boot_metadata_t metadata;
@@ -82,7 +91,7 @@ static void confirm_slot_a_boot(void)
         printf("APP1: Slot A is pending test\r\n");
         printf("APP1: Confirming Slot A boot...\r\n");
 
-        if (Metadata_MarkSlotAValid() == HAL_OK)
+        if (Metadata_MarkSlotValid(BOOT_SLOT_A) == HAL_OK)
         {
             printf("APP1: Slot A marked VALID\r\n");
         }
@@ -136,8 +145,13 @@ int main(void)
   MX_GPIO_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-  HAL_UART_Transmit(&huart2, (uint8_t*)"UART TEST\r\n", 11, HAL_MAX_DELAY);
+  watchdog_kick();
+  printf("\r\nAPP1: SLOT A STARTED\r\n");
+
+  /* A real application would run its self-tests here (peripherals, sensors,
+   * communication) and only confirm itself if they pass. */
   HAL_Delay(3000);
+  watchdog_kick();
   confirm_slot_a_boot();
   /* USER CODE END 2 */
 
@@ -146,9 +160,10 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-	HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-	HAL_UART_Transmit(&huart2, (uint8_t*)"HELLO\r\n", 7, HAL_MAX_DELAY);
-	HAL_Delay(1000);
+    watchdog_kick();
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+    printf("HELLO FROM SLOT A\r\n");
+    HAL_Delay(1000);
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */

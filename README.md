@@ -812,3 +812,4 @@ Tests 1, 2 and 4 passed on hardware with the previous firmware version. **The cu
 This project implements a fail-safe **A/B bootloader** on the STM32F401RE. Dual-slot staging, vector table checks, CRC32 on update and boot, a single trial boot guarded by the independent watchdog, and a power-loss-safe metadata log together keep a known-good firmware bootable when an update is interrupted, corrupted or crashes before it confirms itself.
 
 ---
+
